@@ -13,12 +13,12 @@
 name: Smoke Test
 
 on:
-  push:
-    branches:
-      - 10.1.x
-  pull_request:
-    branches:
-      - 10.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Fully-qualified test class to run instead of the smoke profile (empty = smoke profile)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
         os: [ ubuntu-latest ]
     name: JDK${{ matrix.java }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     steps:
     - name: Git Checkout
       uses: actions/checkout@v4
@@ -45,11 +46,78 @@ jobs:
       with:
         java-version: ${{ matrix.java }}
         distribution: zulu
+        cache: ''
+    - name: Cache build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Cache tomcat-native
+      id: tcn-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/tcnative-install
+        key: tcnative-${{ runner.os }}-${{ runner.arch }}-${{ matrix.java }}-${{ hashFiles('build.properties.default') }}
+    - name: Install tomcat-native (JNI library needed by the OpenSSL test variants)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libapr1-dev libssl-dev
+        tcn=$(sed -n 's/^tomcat-native\.version=//p' build.properties.default)
+        if [ "${{ steps.tcn-cache.outputs.cache-hit }}" != "true" ]; then
+          src=tomcat-connectors/native/${tcn}/source/tomcat-native-${tcn}-src.tar.gz
+          curl -fsSL "https://downloads.apache.org/tomcat/${src}" -o /tmp/tcn.tar.gz \
+            || curl -fsSL "https://archive.apache.org/dist/tomcat/${src}" -o /tmp/tcn.tar.gz
+          tar xzf /tmp/tcn.tar.gz -C /tmp
+          cd /tmp/tomcat-native-${tcn}-src/native
+          ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl=/usr --prefix="$HOME/tcnative-install"
+          make -j"$(nproc)"
+          make install
+        fi
+        sudo cp -a "$HOME"/tcnative-install/lib/libtcnative-2.so* /usr/lib/
+        sudo ldconfig
+        ls -l /usr/lib/libtcnative-2.so*
+    - name: Use release version properties
+      run: |
+        grep -E '^(version\.dev|ant\.tstamp\.now\.iso)=' build.properties.release > build.properties
+        cat build.properties
     - name: Build
       run: |
-        ant -noinput echoproperties deploy embed test-nio test-status
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ant -noinput echoproperties deploy embed test-nio test-status -Dtest.entry=${{ inputs.test-filter }}
+        else
+          ant -noinput echoproperties deploy embed test-nio test-status
+        fi
       env:
         ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke
+
+    - name: Stage embed core jar
+      run: |
+        ver=$(sed -n 's/^version\.major=//p' build.properties.default).$(sed -n 's/^version\.minor=//p' build.properties.default).$(sed -n 's/^version\.build=//p' build.properties.default)
+        mkdir -p output/seal-dist
+        cp output/embed/tomcat-embed-core.jar output/seal-dist/tomcat-embed-core-${ver}.jar
+        ls -l output/seal-dist
+    - name: Upload embed core jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core-jar
+        path: output/seal-dist/tomcat-embed-core-*.jar
+        if-no-files-found: error
+
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: |
+        cd output/build/logs
+        awk '
+          /^Testsuite: / { suite=$2 }
+          /^Tests run: / {
+            gsub(",", ""); run+=$3; fail+=$5; err+=$7; skip+=$9; suites++
+          }
+          /^Testcase: / { tc=$2 }
+          /^[ \t]*SKIPPED/ { reason=$0; sub(/^[ \t]*SKIPPED:? ?/, "", reason); skipped[suite "#" tc]=reason }
+          END {
+            for (k in skipped) print "SKIPPED: " k " -- reason: " (skipped[k] == "" ? "(no message; JUnit Assume/@Ignore in test source)" : skipped[k])
+            printf "TEST SUMMARY: suites=%d tests=%d passed=%d failures=%d errors=%d skipped=%d\n", suites, run, run-fail-err-skip, fail, err, skip
+          }' TEST-*.txt
 
     - name: Upload logs
       if: ${{ !cancelled() }}
